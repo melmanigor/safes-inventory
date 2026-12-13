@@ -940,6 +940,7 @@
         // העברת תמונות ישנות מ-ImgBB לשרת. נפתח רק עם ?migrate=1 בכתובת.
         async function migratePhotos(btn) {
             let ok = 0, bad = 0;
+            const why = {};
             const tasks = [];
             for (const s of allSafesData) for (const field of ['incomingImageUrl', 'outgoingImageUrl']) {
                 const url = s.data[field];
@@ -947,20 +948,34 @@
             }
             const total = tasks.length;
             const one = async ({ id, field, url }) => {
+                let step = 'ImgBB';
                 try {
-                    const r = await fetch(url, { referrerPolicy: 'no-referrer', cache: 'no-store' });
-                    const b = await r.blob();
-                    if (!r.ok || !b.type.startsWith('image/') || b.size < 2000) throw new Error('bad image');
+                    let b = null;
+                    for (let i = 0; i < 2 && !b; i++) {
+                        try {
+                            const r = await fetch(url, { referrerPolicy: 'no-referrer', cache: 'no-store' });
+                            if (r.status === 404) throw new Error('התמונה נמחקה מ-ImgBB');
+                            const x = await r.blob();
+                            if (r.ok && x.type.startsWith('image/') && x.size >= 2000) b = x;
+                            else throw new Error('ImgBB לא החזיר תמונה');
+                        } catch (e) { if (i === 1 || /נמחקה/.test(e.message)) throw e; await new Promise((z) => setTimeout(z, 1500)); }
+                    }
+                    step = 'שרת';
                     const nu = await uploadToServer(await shrinkPhoto(b));
+                    step = 'Firebase';
                     await updateDoc(doc(db, 'safes', id), { [field]: nu, [field + 'Ibb']: url });
                     ok++;
-                } catch (e) { console.warn('migrate', id, field, e); bad++; }
+                } catch (e) {
+                    console.warn('migrate', id, field, step, e);
+                    const k = step === 'ImgBB' ? (e.message || 'ImgBB') : `${step}: ${e.message || e}`;
+                    why[k] = (why[k] || 0) + 1; bad++;
+                }
                 btn.textContent = `מעביר... ${ok + bad} מתוך ${total}`;
             };
-            // 4 תמונות במקביל
+            // 2 תמונות במקביל (יותר מזה ImgBB מתחיל לסרב)
             const queue = tasks.slice();
-            await Promise.all(Array.from({ length: 4 }, async () => { while (queue.length) await one(queue.shift()); }));
-            btn.textContent = !total ? 'אין תמונות להעברה ✓' : bad ? `הועברו ${ok}. ${bad} נכשלו, אפשר ללחוץ שוב` : `הועברו ${ok} תמונות ✓`;
+            await Promise.all(Array.from({ length: 2 }, async () => { while (queue.length) await one(queue.shift()); }));
+            btn.textContent = !total ? 'אין תמונות להעברה ✓' : bad ? `הועברו ${ok}. ${bad} נכשלו (${Object.entries(why).map(([k, v]) => `${k}: ${v}`).join(' · ')}). אפשר ללחוץ שוב` : `הועברו ${ok} תמונות ✓`;
             btn.disabled = false;
         }
         if (new URLSearchParams(location.search).get('migrate') === '1') {
