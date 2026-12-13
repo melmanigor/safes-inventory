@@ -940,22 +940,27 @@
         // העברת תמונות ישנות מ-ImgBB לשרת. נפתח רק עם ?migrate=1 בכתובת.
         async function migratePhotos(btn) {
             let ok = 0, bad = 0;
-            for (const s of allSafesData) {
-                for (const field of ['incomingImageUrl', 'outgoingImageUrl']) {
-                    const url = s.data[field];
-                    if (!url || !/ibb\.co\//.test(url)) continue;
-                    btn.textContent = `מעביר... (${ok + bad + 1})`;
-                    try {
-                        const r = await fetch(url, { referrerPolicy: 'no-referrer', cache: 'no-store' });
-                        const b = await r.blob();
-                        if (!r.ok || !b.type.startsWith('image/') || b.size < 2000) throw new Error('bad image');
-                        const nu = await uploadToServer(b);
-                        await updateDoc(doc(db, 'safes', s.id), { [field]: nu, [field + 'Ibb']: url });
-                        ok++;
-                    } catch (e) { console.warn('migrate', s.id, field, e); bad++; }
-                }
+            const tasks = [];
+            for (const s of allSafesData) for (const field of ['incomingImageUrl', 'outgoingImageUrl']) {
+                const url = s.data[field];
+                if (url && /ibb\.co\//.test(url)) tasks.push({ id: s.id, field, url });
             }
-            btn.textContent = bad ? `הועברו ${ok}. ${bad} נכשלו, אפשר ללחוץ שוב` : `הועברו ${ok} תמונות ✓`;
+            const total = tasks.length;
+            const one = async ({ id, field, url }) => {
+                try {
+                    const r = await fetch(url, { referrerPolicy: 'no-referrer', cache: 'no-store' });
+                    const b = await r.blob();
+                    if (!r.ok || !b.type.startsWith('image/') || b.size < 2000) throw new Error('bad image');
+                    const nu = await uploadToServer(await shrinkPhoto(b));
+                    await updateDoc(doc(db, 'safes', id), { [field]: nu, [field + 'Ibb']: url });
+                    ok++;
+                } catch (e) { console.warn('migrate', id, field, e); bad++; }
+                btn.textContent = `מעביר... ${ok + bad} מתוך ${total}`;
+            };
+            // 4 תמונות במקביל
+            const queue = tasks.slice();
+            await Promise.all(Array.from({ length: 4 }, async () => { while (queue.length) await one(queue.shift()); }));
+            btn.textContent = !total ? 'אין תמונות להעברה ✓' : bad ? `הועברו ${ok}. ${bad} נכשלו, אפשר ללחוץ שוב` : `הועברו ${ok} תמונות ✓`;
             btn.disabled = false;
         }
         if (new URLSearchParams(location.search).get('migrate') === '1') {
