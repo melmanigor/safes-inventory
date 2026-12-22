@@ -146,7 +146,7 @@
         // ===================================
 
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.4.0/firebase-app.js";
-        import { getFirestore, collection, addDoc, onSnapshot, updateDoc, doc, serverTimestamp, query, orderBy } from "https://www.gstatic.com/firebasejs/10.4.0/firebase-firestore.js";
+        import { getFirestore, collection, addDoc, onSnapshot, updateDoc, doc, serverTimestamp, query, orderBy, where, getDocsFromServer } from "https://www.gstatic.com/firebasejs/10.4.0/firebase-firestore.js";
         import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.4.0/firebase-auth.js";
 
         const firebaseConfig = {
@@ -283,6 +283,24 @@
         const listTitle = document.getElementById('listTitle');
         let showingArchive = false;
         let allSafesData = [];
+
+        // סריאל לא יכול להיות פעמיים במלאי. הבדיקה מול השרת ולא רק מול הרשימה שעל המסך,
+        // כי הרשימה עלולה להיות ריקה או ישנה (חיבור איטי, מכשיר אחר הוסיף).
+        const normSerial = (v) => String(v || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
+        const sameSerial = (a, b) => { const x = normSerial(a), y = normSerial(b); return x && y ? x === y : String(a || '').trim() === String(b || '').trim(); };
+        const inStockLocally = (serial) => allSafesData.some(s => !s.data.isArchived && sameSerial(s.data.serialNumber, serial));
+        async function inStockOnServer(serial, exceptId = null) {
+            if (!await waitForUser()) throw new Error('no user');
+            let timer;
+            const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), 15000); });
+            try {
+                const snap = await Promise.race([getDocsFromServer(query(collection(db, 'safes'), where('isArchived', '==', false))), timeout]);
+                return snap.docs.some(d => d.id !== exceptId && sameSerial(d.data().serialNumber, serial));
+            } finally { clearTimeout(timer); }
+        }
+        const duplicateMsg = (serial) => `⚠️ שגיאה: כספת עם המספר הסידורי ${serial} כבר נמצאת במלאי הפעיל בחדר!\nאנא ודא שלא סרקת אותה פעמיים.`;
+        const checkFailedMsg = '⚠️ אין חיבור למלאי, ולכן אי אפשר לבדוק אם הסריאל כבר קיים.\nהכספת לא נשמרה. בדוק את החיבור ונסה שוב.';
+        let savingSafe = false;
 
         let currentCategoryFilter = 'all';
         let currentCategoryName = '';
@@ -575,25 +593,26 @@
 
             if (!serialNumber || !safeType || !originStatus) return alert('נא למלא את כל שדות החובה.');
 
-            const isDuplicate = allSafesData.some(safe => 
-                (safe.data.serialNumber || '').toLowerCase() === serialNumber.toLowerCase() && safe.data.isArchived === false
-            );
-
-            if (isDuplicate) {
-                alert(`⚠️ שגיאה: כספת עם המספר הסידורי ${serialNumber} כבר נמצאת במלאי הפעיל בחדר!\nאנא ודא שלא סרקת אותה פעמיים.`);
-                return;
-            }
+            if (savingSafe) return;
+            if (inStockLocally(serialNumber)) return alert(duplicateMsg(serialNumber));
+            savingSafe = true;
+            submitBtn.disabled = true;
+            const originalText = submitBtn.innerHTML;
+            try {
 
             let incomingImageUrl = null;
             if (incomingFileInput.files.length > 0) {
                 if(IMGBB_API_KEY === "הכנס_כאן_את_המפתח_שלך_מ_IMGBB") return alert("שגיאה: טרם הזנת את מפתח ה-API של ImgBB.");
-                submitBtn.disabled = true;
-                const originalText = submitBtn.innerHTML;
                 submitBtn.innerHTML = '<span class="spinner-border spinner-border-sm" aria-hidden="true"></span> מעלה תמונה...';
                 try { incomingImageUrl = await uploadToImgBB(incomingFileInput.files[0]); } 
-                catch (error) { submitBtn.disabled = false; submitBtn.innerHTML = originalText; return alert('שגיאה בהעלאת התמונה.'); }
-                submitBtn.innerHTML = originalText; submitBtn.disabled = false;
+                catch (error) { return alert('שגיאה בהעלאת התמונה.'); }
             }
+
+            submitBtn.innerHTML = '<span class="spinner-border spinner-border-sm" aria-hidden="true"></span> בודק ושומר...';
+            let duplicate;
+            try { duplicate = await inStockOnServer(serialNumber); }
+            catch (error) { console.warn('duplicate check failed', error); return alert(checkFailedMsg); }
+            if (duplicate) return alert(duplicateMsg(serialNumber));
 
             let ituranStatus = 'none';
             let knockLockStatus = 'none';
@@ -617,6 +636,8 @@
                 returnDetailsDiv.classList.add('d-none'); 
                 ituranWrapper.classList.add('d-none');
             } catch (error) { alert("שגיאה בהוספת הכספת."); }
+
+            } finally { savingSafe = false; submitBtn.disabled = false; submitBtn.innerHTML = originalText; }
         });
 
         const renderSafes = () => {
@@ -791,8 +812,13 @@
 
             document.querySelectorAll('.restore-btn').forEach(btn => {
                 btn.addEventListener('click', async (e) => {
+                    const id = e.currentTarget.getAttribute('data-id');
                     if (confirm('להחזיר כספת זו למלאי הפעיל בחדר? (תמונת היציאה ופרטי הלקוח/השמדה יישמרו)')) {
-                        await updateDoc(doc(db, 'safes', e.currentTarget.getAttribute('data-id')), { isArchived: false, dispatchedAt: null });
+                        const serial = (allSafesData.find(s => s.id === id) || { data: {} }).data.serialNumber;
+                        try {
+                            if (await inStockOnServer(serial, id)) return alert(duplicateMsg(serial));
+                        } catch (error) { console.warn('duplicate check failed', error); return alert(checkFailedMsg); }
+                        await updateDoc(doc(db, 'safes', id), { isArchived: false, dispatchedAt: null });
                     }
                 });
             });
@@ -988,7 +1014,9 @@
         }
 
         const q = query(collection(db, 'safes'), orderBy('timestamp', 'desc'));
-        onSnapshot(q, (snapshot) => {
+        // מאזינים רק אחרי הכניסה. לפני כן השרת דוחה את הבקשה, הרשימה נשארת ריקה ולא מתעדכנת עד רענון.
+        let stopListening = null;
+        const listenToSafes = () => { stopListening = onSnapshot(q, (snapshot) => {
             allSafesData = []; 
             let stats = { total: 0, newSafes: 0, returned: 0, cancelled: 0 };
             const activeSafes = [];
@@ -1011,7 +1039,12 @@
 
             updateStatsDashboard(stats, activeSafes, snapshot);
             renderSafes();
-        });
+        }, (error) => {
+            console.warn('safes listener stopped, retrying', error);
+            stopListening = null;
+            setTimeout(() => { if (auth.currentUser && !stopListening) listenToSafes(); }, 3000);
+        }); };
+        onAuthStateChanged(auth, (user) => { if (user && !stopListening) listenToSafes(); });
 
         // ==========================================
         // מנגנון סריקה משולב חכם עבור Cashdro ומדבקות רגילות
@@ -1177,13 +1210,13 @@
         const versionBadge = document.getElementById('versionBadge');
         versionBadge.addEventListener('mousedown', () => {
             versionPressTimer = setTimeout(() => {
-                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v2.6 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
+                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v2.7 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
             }, 2000);
         });
         versionBadge.addEventListener('mouseup', () => clearTimeout(versionPressTimer));
         versionBadge.addEventListener('touchstart', () => {
             versionPressTimer = setTimeout(() => {
-                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v2.6 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
+                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v2.7 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
             }, 2000);
         });
         versionBadge.addEventListener('touchend', () => clearTimeout(versionPressTimer));
@@ -1393,7 +1426,7 @@
 
         <!-- רגל העמוד: זכויות יוצרים ומספר גרסה מוסתר לחלוטין (לחיצה ארוכה בצד שמאל) -->
         <div class="d-flex justify-content-between align-items-center mt-5 mb-3 px-2">
-            <span id="versionBadge" class="version-badge" title="גרסת מערכת">v2.6</span>
+            <span id="versionBadge" class="version-badge" title="גרסת מערכת">v2.7</span>
             <small class="text-muted text-center flex-fill">© זכויות יוצרים איגור מלמן לטובת מרלוג</small>
             <span style="width: 25px;"></span>
         </div>
