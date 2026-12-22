@@ -132,7 +132,7 @@
         
         .version-badge {
             font-size: 0.75rem;
-            opacity: 0;
+            opacity: 0.8;
             cursor: pointer;
             user-select: none;
         }
@@ -317,6 +317,26 @@
             return runTransaction(db, async (tx) => {
                 if ((await tx.get(ref)).exists()) return false;
                 tx.set(ref, data);
+                return true;
+            });
+        }
+        // תיקון סריאל. רשומה במלאי עוברת למזהה של הסריאל החדש, כך שגם קליטה של אותו סריאל באותו רגע לא תיצור כפול.
+        async function changeSerial(id, serialNumber) {
+            const docs = await serverDocs();
+            const cur = docs.find(d => d.id === id);
+            if (!cur) throw new Error('record not found');
+            const ref = doc(db, 'safes', id);
+            if (cur.isArchived || sameSerial(cur.serialNumber, serialNumber)) { await updateDoc(ref, { serialNumber }); return true; }
+            if (activeIn(docs, serialNumber, id)) return false;
+            const ids = new Set(docs.map(d => d.id));
+            let n = 1; while (ids.has(`sn_${serialKey(serialNumber)}_${n}`)) n++;
+            const target = doc(db, 'safes', `sn_${serialKey(serialNumber)}_${n}`);
+            return runTransaction(db, async (tx) => {
+                const old = await tx.get(ref), taken = await tx.get(target);
+                if (!old.exists()) throw new Error('record not found');
+                if (taken.exists()) return false;
+                tx.set(target, { ...old.data(), serialNumber });
+                tx.delete(ref);
                 return true;
             });
         }
@@ -790,6 +810,7 @@
                         </div>
                         <div class="d-flex flex-column gap-2">
                             ${actionButton}
+                            <button class="btn btn-outline-primary btn-sm rounded-circle edit-btn" data-id="${id}" title="תקן מספר סידורי" aria-label="תקן מספר סידורי">✏️</button>
                             <button class="btn btn-outline-secondary btn-sm rounded-circle remove-btn" data-id="${id}" title="מחק רשומה לצמיתות" aria-label="מחק רשומה לצמיתות">🗑️</button>
                         </div>
                     </div>
@@ -829,6 +850,10 @@
                     dispatchCustomerFields.classList.remove('d-none'); 
                     dispatchModal.classList.remove('d-none');
                 });
+            });
+
+            document.querySelectorAll('.edit-btn').forEach(btn => {
+                btn.addEventListener('click', (e) => openEditSerial(e.currentTarget.getAttribute('data-id')));
             });
 
             // מחיקה לצמיתות: לרשומה שנקלטה בטעות. כספת שיצאה ללקוח מוציאים עם 📤, כדי שתישמר בארכיון.
@@ -918,6 +943,35 @@
                 tbody.appendChild(tr);
             });
         };
+
+        const editModal = document.getElementById('editSerialModal');
+        const editInput = document.getElementById('editSerialInput');
+        const editSaveBtn = document.getElementById('btnSaveSerial');
+        let editId = null;
+        function openEditSerial(id) {
+            const safeObj = allSafesData.find(s => s.id === id);
+            if (!safeObj) return;
+            editId = id;
+            document.getElementById('editSerialOld').textContent = safeObj.data.serialNumber || '';
+            editInput.value = safeObj.data.serialNumber || '';
+            editModal.classList.remove('d-none');
+            editInput.focus(); editInput.select();
+        }
+        const closeEditSerial = () => { editModal.classList.add('d-none'); editId = null; };
+        document.getElementById('btnCancelSerial').addEventListener('click', closeEditSerial);
+        document.getElementById('editSerialForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (!editId || editSaveBtn.disabled) return;
+            const serialNumber = editInput.value.trim();
+            if (!serialNumber) return alert('נא להזין מספר סידורי.');
+            if (serialNumber === document.getElementById('editSerialOld').textContent) return closeEditSerial();
+            editSaveBtn.disabled = true; editSaveBtn.textContent = 'בודק ושומר...';
+            try {
+                if (!await changeSerial(editId, serialNumber)) return alert(duplicateMsg(serialNumber));
+                closeEditSerial();
+            } catch (error) { console.warn('serial change failed', error); alert('⚠️ המספר הסידורי לא שונה. בדוק את החיבור ונסה שוב.'); }
+            finally { editSaveBtn.disabled = false; editSaveBtn.textContent = 'שמור'; }
+        });
 
         dispatchTypeSelect.addEventListener('change', (e) => {
             if (e.target.value === 'destruction') {
@@ -1239,18 +1293,18 @@
             }
         });
 
-        // לחיצה ארוכה על מספר הגרסה המוסתר
+        // לחיצה ארוכה על מספר הגרסה
         let versionPressTimer;
         const versionBadge = document.getElementById('versionBadge');
         versionBadge.addEventListener('mousedown', () => {
             versionPressTimer = setTimeout(() => {
-                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v2.9 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
+                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v3.0 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
             }, 2000);
         });
         versionBadge.addEventListener('mouseup', () => clearTimeout(versionPressTimer));
         versionBadge.addEventListener('touchstart', () => {
             versionPressTimer = setTimeout(() => {
-                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v2.9 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
+                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v3.0 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
             }, 2000);
         });
         versionBadge.addEventListener('touchend', () => clearTimeout(versionPressTimer));
@@ -1458,9 +1512,9 @@
 
         </div>
 
-        <!-- רגל העמוד: זכויות יוצרים ומספר גרסה מוסתר לחלוטין (לחיצה ארוכה בצד שמאל) -->
+        <!-- רגל העמוד: זכויות יוצרים ומספר גרסה (לחיצה ארוכה מציגה פרטים) -->
         <div class="d-flex justify-content-between align-items-center mt-5 mb-3 px-2">
-            <span id="versionBadge" class="version-badge" title="גרסת מערכת">v2.9</span>
+            <span id="versionBadge" class="version-badge" title="גרסת מערכת">גרסה 3.0</span>
             <small class="text-muted text-center flex-fill">© זכויות יוצרים איגור מלמן לטובת מרלוג</small>
             <span style="width: 25px;"></span>
         </div>
@@ -1520,6 +1574,20 @@
                 <input type="file" id="outgoingFileInput" accept="image/*" capture="environment" class="d-none">
             </div>
         </div>
+    </div>
+
+    <!-- מודאל תיקון מספר סידורי -->
+    <div id="editSerialModal" class="d-none position-fixed top-0 start-0 w-100 h-100 d-flex justify-content-center align-items-center z-3 glass-modal p-3">
+        <form id="editSerialForm" class="car-dashboard-card p-4 w-100 shadow-lg border-0 text-center" style="max-width: 400px;">
+            <h4 class="fw-bolder mb-3">תיקון מספר סידורי</h4>
+            <p class="text-muted small mb-3">המספר הנוכחי: <strong id="editSerialOld"></strong></p>
+            <label for="editSerialInput" class="form-label small fw-bold">המספר הנכון</label>
+            <input type="text" id="editSerialInput" class="form-control car-input fw-bold text-center mb-4" autocomplete="off">
+            <div class="d-flex flex-column gap-2">
+                <button type="submit" id="btnSaveSerial" class="btn btn-primary fw-bold py-2">שמור</button>
+                <button type="button" id="btnCancelSerial" class="btn btn-link text-danger fw-bold text-decoration-none">ביטול</button>
+            </div>
+        </form>
     </div>
 </body>
 </html>
