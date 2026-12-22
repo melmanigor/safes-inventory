@@ -146,7 +146,7 @@
         // ===================================
 
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.4.0/firebase-app.js";
-        import { getFirestore, collection, addDoc, onSnapshot, updateDoc, doc, serverTimestamp, query, orderBy, where, getDocsFromServer, deleteDoc } from "https://www.gstatic.com/firebasejs/10.4.0/firebase-firestore.js";
+        import { getFirestore, collection, onSnapshot, updateDoc, doc, serverTimestamp, query, orderBy, deleteDoc, runTransaction } from "https://www.gstatic.com/firebasejs/10.4.0/firebase-firestore.js";
         import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.4.0/firebase-auth.js";
 
         const firebaseConfig = {
@@ -286,17 +286,39 @@
 
         // סריאל לא יכול להיות פעמיים במלאי. הבדיקה מול השרת ולא רק מול הרשימה שעל המסך,
         // כי הרשימה עלולה להיות ריקה או ישנה (חיבור איטי, מכשיר אחר הוסיף).
-        const normSerial = (v) => String(v || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
-        const sameSerial = (a, b) => { const x = normSerial(a), y = normSerial(b); return x && y ? x === y : String(a || '').trim() === String(b || '').trim(); };
+        const serialKey = (v) => String(v || '').toUpperCase().replace(/[^0-9A-Z]/g, '').replace(/^0+/, '') || encodeURIComponent(String(v || '').trim());
+        const sameSerial = (a, b) => serialKey(a) === serialKey(b);
         const inStockLocally = (serial) => allSafesData.some(s => !s.data.isArchived && sameSerial(s.data.serialNumber, serial));
-        async function inStockOnServer(serial, exceptId = null) {
-            if (!await waitForUser()) throw new Error('no user');
-            let timer;
-            const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), 15000); });
-            try {
-                const snap = await Promise.race([getDocsFromServer(query(collection(db, 'safes'), where('isArchived', '==', false))), timeout]);
-                return snap.docs.some(d => d.id !== exceptId && sameSerial(d.data().serialNumber, serial));
-            } finally { clearTimeout(timer); }
+        // קריאה ישירה מהשרת (REST). הקריאה דרך החיבור החי של Firestore נתקעת לפעמים כשנשמרות כמה כספות יחד.
+        async function serverDocs() {
+            const user = await waitForUser();
+            if (!user) throw new Error('no user');
+            const r = await fetch(`https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents:runQuery`, {
+                method: 'POST', cache: 'no-store', signal: AbortSignal.timeout(15000),
+                headers: { Authorization: 'Bearer ' + await user.getIdToken(), 'Content-Type': 'application/json' },
+                body: JSON.stringify({ structuredQuery: { from: [{ collectionId: 'safes' }], select: { fields: [{ fieldPath: 'serialNumber' }, { fieldPath: 'isArchived' }] } } })
+            });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return (await r.json()).filter(x => x.document).map(({ document: d }) => {
+                const f = d.fields || {}, sn = f.serialNumber || {};
+                return { id: d.name.split('/').pop(), serialNumber: sn.stringValue ?? sn.integerValue ?? '', isArchived: !!(f.isArchived && f.isArchived.booleanValue) };
+            });
+        }
+        const activeIn = (docs, serial, exceptId = null) => docs.some(d => d.id !== exceptId && !d.isArchived && sameSerial(d.serialNumber, serial));
+        const inStockOnServer = async (serial, exceptId = null) => activeIn(await serverDocs(), serial, exceptId);
+        // מזהה הרשומה נגזר מהסריאל, כך ששני מכשירים ששומרים את אותו סריאל באותו רגע מגיעים לאותה רשומה, ורק אחד מצליח.
+        // אותו כלל בדיוק נמצא באפליקציית הלוז (lz-viewer). שינוי כאן מחייב שינוי גם שם.
+        async function addSafeOnce(data) {
+            const docs = await serverDocs();
+            if (activeIn(docs, data.serialNumber)) return false;
+            const ids = new Set(docs.map(d => d.id));
+            let n = 1; while (ids.has(`sn_${serialKey(data.serialNumber)}_${n}`)) n++;
+            const ref = doc(db, 'safes', `sn_${serialKey(data.serialNumber)}_${n}`);
+            return runTransaction(db, async (tx) => {
+                if ((await tx.get(ref)).exists()) return false;
+                tx.set(ref, data);
+                return true;
+            });
         }
         const duplicateMsg = (serial) => `⚠️ שגיאה: כספת עם המספר הסידורי ${serial} כבר נמצאת במלאי הפעיל בחדר!\nאנא ודא שלא סרקת אותה פעמיים.`;
         const checkFailedMsg = '⚠️ אין חיבור למלאי, ולכן אי אפשר לבדוק אם הסריאל כבר קיים.\nהכספת לא נשמרה. בדוק את החיבור ונסה שוב.';
@@ -609,11 +631,6 @@
             }
 
             submitBtn.innerHTML = '<span class="spinner-border spinner-border-sm" aria-hidden="true"></span> בודק ושומר...';
-            let duplicate;
-            try { duplicate = await inStockOnServer(serialNumber); }
-            catch (error) { console.warn('duplicate check failed', error); return alert(checkFailedMsg); }
-            if (duplicate) return alert(duplicateMsg(serialNumber));
-
             let ituranStatus = 'none';
             let knockLockStatus = 'none';
 
@@ -625,17 +642,18 @@
             }
 
             try {
-                await addDoc(collection(db, 'safes'), {
+                const added = await addSafeOnce({
                     serialNumber, safeType, originStatus, customerName, safeNumber, safeConditionNotes,
                     hasIturan: (ituranStatus === 'installed'), ituranStatus, 
                     hasKnockLock: (knockLockStatus === 'installed'), knockLockStatus, 
                     incomingImageUrl, isArchived: false, timestamp: serverTimestamp() 
                 });
+                if (!added) return alert(duplicateMsg(serialNumber));
                 alert("✅ הכספת נוספה בהצלחה!");
                 form.reset();
                 returnDetailsDiv.classList.add('d-none'); 
                 ituranWrapper.classList.add('d-none');
-            } catch (error) { alert("שגיאה בהוספת הכספת."); }
+            } catch (error) { console.warn('add failed', error); alert(checkFailedMsg); }
 
             } finally { savingSafe = false; submitBtn.disabled = false; submitBtn.innerHTML = originalText; }
         });
@@ -1226,13 +1244,13 @@
         const versionBadge = document.getElementById('versionBadge');
         versionBadge.addEventListener('mousedown', () => {
             versionPressTimer = setTimeout(() => {
-                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v2.8 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
+                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v2.9 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
             }, 2000);
         });
         versionBadge.addEventListener('mouseup', () => clearTimeout(versionPressTimer));
         versionBadge.addEventListener('touchstart', () => {
             versionPressTimer = setTimeout(() => {
-                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v2.8 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
+                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v2.9 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
             }, 2000);
         });
         versionBadge.addEventListener('touchend', () => clearTimeout(versionPressTimer));
@@ -1442,7 +1460,7 @@
 
         <!-- רגל העמוד: זכויות יוצרים ומספר גרסה מוסתר לחלוטין (לחיצה ארוכה בצד שמאל) -->
         <div class="d-flex justify-content-between align-items-center mt-5 mb-3 px-2">
-            <span id="versionBadge" class="version-badge" title="גרסת מערכת">v2.8</span>
+            <span id="versionBadge" class="version-badge" title="גרסת מערכת">v2.9</span>
             <small class="text-muted text-center flex-fill">© זכויות יוצרים איגור מלמן לטובת מרלוג</small>
             <span style="width: 25px;"></span>
         </div>
