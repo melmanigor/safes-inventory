@@ -130,6 +130,11 @@
         .crop-container { max-height: 55vh; width: 100%; overflow: hidden; background: #000; border-radius: 12px; }
         .crop-container img { display: block; max-width: 100%; }
         
+        .outside-card, .outside-card:hover { border: 2px solid #f97316; }
+        .outside-badge { background: #f97316; color: #111827; }
+        .outside-text { color: #fb923c; }
+        [data-bs-theme="light"] .outside-text { color: #c2410c; }
+
         .version-badge {
             font-size: 0.75rem;
             opacity: 0.8;
@@ -340,7 +345,7 @@
                 return true;
             });
         }
-        const duplicateMsg = (serial) => `⚠️ שגיאה: כספת עם המספר הסידורי ${serial} כבר נמצאת במלאי הפעיל בחדר!\nאנא ודא שלא סרקת אותה פעמיים.`;
+        const duplicateMsg = (serial) => `⚠️ שגיאה: כספת עם המספר הסידורי ${serial} כבר נמצאת במלאי הפעיל!\nאנא ודא שלא סרקת אותה פעמיים.`;
         const checkFailedMsg = '⚠️ אין חיבור למלאי, ולכן אי אפשר לבדוק אם הסריאל כבר קיים.\nהכספת לא נשמרה. בדוק את החיבור ונסה שוב.';
         let savingSafe = false;
 
@@ -543,7 +548,7 @@
             }
 
             let csvContent = "\uFEFF"; 
-            csvContent += "מספר סידורי,סוג כספת,סטטוס בחדר,תאריך קליטה,איתוראן מותקן,מנעול נקישות מותקן,התקבלה מלקוח / בוטלה אצל,הערות קליטה,תאריך יציאה/השמדה,מטרת יציאה / לקוח,מספר כספת יציאה\n";
+            csvContent += "מספר סידורי,סוג כספת,סטטוס בחדר,תאריך קליטה,איתוראן מותקן,מנעול נקישות מותקן,התקבלה מלקוח / בוטלה אצל,הערות קליטה,תאריך יציאה/השמדה,מטרת יציאה / לקוח,מספר כספת יציאה,מחוץ לחדר\n";
 
             dataToExport.forEach(safe => {
                 const d = safe.data;
@@ -573,7 +578,8 @@
                     escapeCSV(d.safeConditionNotes),
                     escapeCSV(outDate),
                     escapeCSV(targetCustomer),
-                    escapeCSV(d.outgoingSafeNumber)
+                    escapeCSV(d.outgoingSafeNumber),
+                    escapeCSV(d.isArchived ? '' : (d.outsideRoom ? 'כן' : 'לא'))
                 ].join(",") + "\n";
             });
 
@@ -736,8 +742,23 @@
                 const isSDM = (data.safeType === 'SDM-100' || data.safeType === 'SDM-500');
                 const canHaveIturan = allowedIturanTypes.includes(data.safeType);
 
+                // סימון מיקום: הכספת נשארת במלאי הפעיל, אבל עומדת פיזית מחוץ לחדר.
+                const isOutside = !data.isArchived && !!data.outsideRoom;
+                const outsideSince = isOutside && data.outsideRoomAt ? data.outsideRoomAt.toDate().toLocaleDateString('he-IL') : '';
+                const outsideBadge = isOutside ? '<span class="badge outside-badge me-1">🚪 מחוץ לחדר</span>' : '';
+
                 let togglesUI = '';
                 let checkboxesHTML = '';
+                if (!data.isArchived) {
+                    checkboxesHTML += `
+                        <div class="form-check form-switch car-inner-box p-2 rounded border mb-2 d-flex align-items-center">
+                            <input class="form-check-input ms-2 mt-0 outside-cb cursor-pointer" type="checkbox" role="switch" id="outside_${id}" data-id="${id}" ${isOutside ? 'checked' : ''}>
+                            <label for="outside_${id}" class="form-check-label small fw-bold cursor-pointer ${isOutside ? 'outside-text' : 'text-body-secondary'}">
+                                🚪 הכספת מחוץ לחדר
+                            </label>
+                        </div>
+                    `;
+                }
                 if (isSDM) {
                     checkboxesHTML += `
                         <div class="form-check form-switch car-inner-box p-2 rounded border mb-2 d-flex align-items-center">
@@ -783,7 +804,7 @@
                     : `<button class="btn btn-outline-danger btn-sm rounded-circle delete-btn" data-id="${id}" title="הוצא מהחדר">📤</button>`;
 
                 const div = document.createElement('div');
-                div.className = "car-dashboard-card mb-3 p-3";
+                div.className = `car-dashboard-card mb-3 p-3${isOutside ? ' outside-card' : ''}`;
                 div.innerHTML = `
                     <div class="d-flex justify-content-between align-items-start">
                         <div class="w-100 pe-2">
@@ -802,6 +823,7 @@
                             
                             <div class="mb-2">
                                 ${statusBadge}
+                                ${outsideBadge}
                                 ${data.isArchived ? '<span class="badge bg-secondary">ארכיון</span>' : ''}
                             </div>
                             
@@ -815,7 +837,8 @@
                         </div>
                     </div>
                     <div class="mt-2 pt-2 border-top border-secondary-subtle text-muted small">
-                        🕒 ${data.isArchived ? daysInRoomText : `בחדר: <span class="fw-bold">${daysInRoomText}</span>${dateString ? `(${dateString})` : ''}`}
+                        ${isOutside ? `<div class="outside-text fw-bold">🚪 מחוץ לחדר${outsideSince ? ` מאז ${outsideSince}` : ''}</div>` : ''}
+                        🕒 ${data.isArchived ? daysInRoomText : `${isOutside ? 'נקלטה' : 'בחדר'}: <span class="fw-bold">${daysInRoomText}</span>${dateString ? `(${dateString})` : ''}`}
                     </div>
                 `;
                 listContainer.appendChild(div);
@@ -830,6 +853,19 @@
                     } catch (error) {
                         alert("שגיאה בעדכון מסד הנתונים.");
                         e.target.checked = !e.target.checked;
+                    }
+                });
+            });
+
+            document.querySelectorAll('.outside-cb').forEach(cb => {
+                cb.addEventListener('change', async (e) => {
+                    const box = e.target, outside = box.checked;
+                    try {
+                        await updateDoc(doc(db, 'safes', box.getAttribute('data-id')), { outsideRoom: outside, outsideRoomAt: outside ? serverTimestamp() : null });
+                    } catch (error) {
+                        console.warn('outside update failed', error);
+                        alert("שגיאה בעדכון מסד הנתונים.");
+                        box.checked = !outside;
                     }
                 });
             });
@@ -877,7 +913,7 @@
                         try {
                             if (await inStockOnServer(serial, id)) return alert(duplicateMsg(serial));
                         } catch (error) { console.warn('duplicate check failed', error); return alert(checkFailedMsg); }
-                        await updateDoc(doc(db, 'safes', id), { isArchived: false, dispatchedAt: null });
+                        await updateDoc(doc(db, 'safes', id), { isArchived: false, dispatchedAt: null, outsideRoom: false, outsideRoomAt: null });
                     }
                 });
             });
@@ -894,6 +930,11 @@
                 if (safe.data.hasIturan) totalIturan++;
             });
             document.getElementById('statIturan').textContent = totalIturan;
+
+            const outside = allActiveSafes.filter(safe => safe.data.outsideRoom).length;
+            const outsideEl = document.getElementById('statOutside');
+            outsideEl.textContent = `🚪 מתוכן ${outside} מחוץ לחדר`;
+            outsideEl.classList.toggle('d-none', !outside);
 
             let totalArchive = 0;
             snapshot.forEach(docSnap => {
@@ -1298,13 +1339,13 @@
         const versionBadge = document.getElementById('versionBadge');
         versionBadge.addEventListener('mousedown', () => {
             versionPressTimer = setTimeout(() => {
-                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v3.0 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
+                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v3.1 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
             }, 2000);
         });
         versionBadge.addEventListener('mouseup', () => clearTimeout(versionPressTimer));
         versionBadge.addEventListener('touchstart', () => {
             versionPressTimer = setTimeout(() => {
-                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v3.0 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
+                alert("ℹ️ מערכת ניהול כספות מרלוג\nגרסה: v3.1 (כולל תמיכה בברקוד Cashdro)\nמפתח: איגור מלמן");
             }, 2000);
         });
         versionBadge.addEventListener('touchend', () => clearTimeout(versionPressTimer));
@@ -1456,8 +1497,9 @@
                 <div class="row g-3 text-center">
                     <div class="col-6">
                         <div id="cardStatTotal" class="car-dashboard-card p-3 h-100 cursor-pointer stat-card">
-                            <div class="small fw-bold text-muted mb-1">סה"כ פעיל בחדר</div>
+                            <div class="small fw-bold text-muted mb-1">סה"כ במלאי הפעיל</div>
                             <div class="fs-1 fw-bolder car-metric-value" id="statTotal">0</div>
+                            <div class="small outside-text fw-bold d-none" id="statOutside"></div>
                         </div>
                     </div>
                     <div class="col-6">
@@ -1514,7 +1556,7 @@
 
         <!-- רגל העמוד: זכויות יוצרים ומספר גרסה (לחיצה ארוכה מציגה פרטים) -->
         <div class="d-flex justify-content-between align-items-center mt-5 mb-3 px-2">
-            <span id="versionBadge" class="version-badge" title="גרסת מערכת">גרסה 3.0</span>
+            <span id="versionBadge" class="version-badge" title="גרסת מערכת">גרסה 3.1</span>
             <small class="text-muted text-center flex-fill">© זכויות יוצרים איגור מלמן לטובת מרלוג</small>
             <span style="width: 25px;"></span>
         </div>
